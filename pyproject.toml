@@ -21,6 +21,11 @@ dev = [
   "pytest>=7",
   "pytest-cov",
 ]
+learn = [
+  # Install CPU torch from https://download.pytorch.org/whl/cpu when setting up:
+  #   pip install -e '.[learn]' --extra-index-url https://download.pytorch.org/whl/cpu
+  "torch>=2.2,<2.6",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

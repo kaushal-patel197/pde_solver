@@ -1,0 +1,10 @@
+{
+  "wall_seconds": 742.6566159725189,
+  "epochs": 500,
+  "batch_size": 256,
+  "lr": 0.0003,
+  "seed": 0,
+  "k_step": 5,
+  "n_params": 23528,
+  "data_path": "data/phase1_mvp.npz"
+}

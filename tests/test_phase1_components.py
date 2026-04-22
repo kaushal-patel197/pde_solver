@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 
-from fml_bench.data.dataset import FlowMapPairDataset
+from fml_bench.data.dataset import FlowMapKStepDataset, FlowMapPairDataset
 from fml_bench.metrics import mean_relative_l2, rollout_error_per_t, relative_l2
 from fml_bench.models.resnet_fml import ResNetFML
 from fml_bench.rollout import rollout
+from fml_bench.train import kstep_forward
 
 
 def test_resnet_forward_shape_and_identity_bias():
@@ -108,3 +110,69 @@ def test_mean_relative_l2_reduces_to_scalar():
     target = torch.randn(4, 128)
     out = mean_relative_l2(pred, target)
     assert out.dim() == 0
+
+
+# ---------- K-step ablation tests ----------
+
+def test_kstep_dataset_length_and_shape():
+    traj = np.random.randn(6, 21, 32).astype(np.float32)  # 6 traj, 21 snapshots
+    ds = FlowMapKStepDataset(traj, k_step=3)
+    # starts_per_traj = 21 - 3 = 18
+    assert len(ds) == 6 * 18
+    y_start, y_future = ds[0]
+    assert y_start.shape == (32,)
+    assert y_future.shape == (3, 32)
+    # y_start == traj[0, 0]; y_future == traj[0, 1..3]
+    assert torch.equal(y_start, torch.from_numpy(traj[0, 0]))
+    assert torch.equal(y_future, torch.from_numpy(traj[0, 1:4]))
+
+
+def test_kstep_dataset_k_equals_1_matches_pair_dataset_semantically():
+    """For K=1, FlowMapKStepDataset should expose the same pairs as FlowMapPairDataset,
+    just with an explicit K dimension on the target."""
+    traj = np.random.randn(4, 11, 8).astype(np.float32)
+    pair_ds = FlowMapPairDataset(traj)
+    k1_ds = FlowMapKStepDataset(traj, k_step=1)
+    assert len(pair_ds) == len(k1_ds)
+    for idx in [0, 1, 9, 10, 19, 20, len(pair_ds) - 1]:
+        pair_y0, pair_y1 = pair_ds[idx]
+        k1_y0, k1_y1 = k1_ds[idx]
+        assert torch.equal(pair_y0, k1_y0)
+        assert torch.equal(pair_y1, k1_y1.squeeze(0))
+
+
+def test_kstep_dataset_rejects_too_large_K():
+    traj = np.random.randn(2, 5, 3).astype(np.float32)
+    with pytest.raises(ValueError):
+        FlowMapKStepDataset(traj, k_step=5)  # 5 snapshots cannot form even one K=5 window
+
+
+def test_kstep_forward_shape_and_equivalent_to_sequential_rollout():
+    torch.manual_seed(0)
+    model = ResNetFML(nx=16, hidden=8, n_blocks=2)
+    y = torch.randn(3, 16)
+    k = 4
+    pred = kstep_forward(model, y, k=k)
+    assert pred.shape == (3, k, 16)
+    # Compare against a hand-unrolled reference:
+    expected = []
+    cur = y
+    for _ in range(k):
+        cur = model(cur)
+        expected.append(cur)
+    expected = torch.stack(expected, dim=1)
+    assert torch.allclose(pred, expected, atol=0, rtol=0)
+
+
+def test_kstep_forward_respects_gradient_flow():
+    """Loss on later-step predictions must flow gradients to model params."""
+    torch.manual_seed(0)
+    model = ResNetFML(nx=8, hidden=4, n_blocks=1)
+    y = torch.randn(2, 8, requires_grad=False)
+    pred = kstep_forward(model, y, k=3)
+    loss = pred[:, -1].pow(2).sum()  # only loss on the final step
+    loss.backward()
+    # Every parameter should have received a nonzero gradient
+    for name, p in model.named_parameters():
+        assert p.grad is not None, f"{name} has no grad"
+        assert torch.any(p.grad != 0), f"{name} grad all zero"

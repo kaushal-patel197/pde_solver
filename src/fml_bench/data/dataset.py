@@ -57,3 +57,48 @@ class FlowMapPairDataset(Dataset):
     def trajectories(self) -> torch.Tensor:
         """Underlying trajectory tensor (N, Nt+1, Nx), no copy."""
         return self._traj
+
+
+class FlowMapKStepDataset(Dataset):
+    """Yields (y_n, y_{n+1..n+K}) tuples for K-step training.
+
+    Given trajectories of shape (N, Nt+1, Nx) and a target horizon K, exposes
+    N * (Nt - K + 1) windows, each returning:
+
+        y_start  : (Nx,)         tensor — y at the window's starting time
+        y_future : (K, Nx)       tensor — y at the next K timesteps
+
+    The K=1 case is semantically equivalent to ``FlowMapPairDataset`` but
+    returns y_future with an explicit time axis of size 1.
+    """
+
+    def __init__(self, trajectories: np.ndarray, k_step: int):
+        if trajectories.ndim != 3:
+            raise ValueError(f"expected 3-D trajectories, got shape {trajectories.shape}")
+        if k_step < 1:
+            raise ValueError(f"k_step must be >= 1, got {k_step}")
+        self._traj = torch.from_numpy(np.ascontiguousarray(trajectories))
+        self._n_traj, self._n_snap, self._nx = self._traj.shape
+        self._k_step = k_step
+        self._starts_per_traj = self._n_snap - k_step
+        if self._starts_per_traj <= 0:
+            raise ValueError(
+                f"trajectory has {self._n_snap} snapshots; k_step={k_step} leaves no valid starts"
+            )
+
+    def __len__(self) -> int:
+        return self._n_traj * self._starts_per_traj
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        traj_i, start = divmod(idx, self._starts_per_traj)
+        y_start = self._traj[traj_i, start]
+        y_future = self._traj[traj_i, start + 1 : start + 1 + self._k_step]  # (K, Nx)
+        return y_start, y_future
+
+    @property
+    def k_step(self) -> int:
+        return self._k_step
+
+    @property
+    def trajectories(self) -> torch.Tensor:
+        return self._traj

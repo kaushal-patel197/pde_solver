@@ -1,14 +1,22 @@
-"""Phase-1 MVP training loop — single-step MSE flow-map training.
+"""Phase-1 (MVP + K-step ablation) training loop.
 
-No Hydra, no distributed, no wandb — just argparse and prints to stdout.
-Checkpoints the final model and a training history JSON. Evaluation happens
-in ``fml_bench.evaluate``.
+Training runs minimize the K-step unrolled MSE loss
+
+    L(θ) = (1/K) · Σ_{k=1..K} ‖Φ_θ^k(y_n) − y_{n+k}‖²
+
+where Φ_θ is the ResNet flow map and Φ_θ^k is k applications. K=1 reduces to
+the single-step loss the poster describes (and matches the Phase-1-MVP
+baseline in docs/phase1_mvp/). K>1 is the RT-ResNet / RS-ResNet formulation
+from Qin-Wu-Xiu (2018, arXiv:1811.05537) that the Churchill-Xiu (2023)
+poster did not adopt; whether it helps on 1D RD is empirically open —
+Lippe et al. (PDE-Refiner, arXiv:2308.05732) found the related pushforward
+trick does *not* help on Kuramoto–Sivashinsky.
 
 Usage:
     python -m fml_bench.train \
         --data data/phase1_mvp.npz \
-        --out  results/phase1_mvp \
-        --epochs 500 --batch-size 256 --seed 0
+        --out  results/phase1_kstep/K3 \
+        --epochs 500 --batch-size 256 --seed 0 --k-step 3
 """
 from __future__ import annotations
 
@@ -22,7 +30,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from fml_bench.data.dataset import FlowMapPairDataset, load_phase1
+from fml_bench.data.dataset import FlowMapKStepDataset, load_phase1
 from fml_bench.metrics import mean_relative_l2, rollout_error_per_t
 from fml_bench.models.resnet_fml import ResNetFML
 from fml_bench.rollout import rollout
@@ -32,6 +40,16 @@ def set_seed(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
+def kstep_forward(model: torch.nn.Module, y_start: torch.Tensor, k: int) -> torch.Tensor:
+    """Unroll the model k steps from y_start. Returns (B, k, nx)."""
+    preds = []
+    y = y_start
+    for _ in range(k):
+        y = model(y)
+        preds.append(y)
+    return torch.stack(preds, dim=1)
 
 
 def one_step_eval(model: torch.nn.Module, trajectories: torch.Tensor) -> float:
@@ -53,12 +71,10 @@ def rollout_eval(
     y0 = trajectories[:, 0]
     pred = rollout(model, y0, n_steps=n_steps)
     target = trajectories
-    err_t = rollout_error_per_t(pred, target)  # (T+1,)
+    err_t = rollout_error_per_t(pred, target)
     return {
         "rel_l2_at_T": float(err_t[-1].item()),
         "rel_l2_per_t": err_t.detach().cpu().numpy().tolist(),
-        "pred": pred.detach().cpu(),
-        "target": target.detach().cpu(),
     }
 
 
@@ -74,10 +90,12 @@ def main() -> None:
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--hidden", type=int, default=40)
     p.add_argument("--n-blocks", type=int, default=4)
+    p.add_argument("--k-step", type=int, default=1,
+                   help="rollout horizon used in the training loss (K=1 is the poster baseline)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--val-rollout-every", type=int, default=50)
     p.add_argument("--smoke", action="store_true",
-                   help="fast smoke-test knobs (few epochs, small batches)")
+                   help="fast smoke-test knobs (few epochs)")
     args = p.parse_args()
 
     if args.smoke:
@@ -96,18 +114,18 @@ def main() -> None:
     n_rollout_steps = train_traj.shape[1] - 1
     nx = train_traj.shape[-1]
 
-    train_ds = FlowMapPairDataset(train_traj.numpy())
+    train_ds = FlowMapKStepDataset(train_traj.numpy(), k_step=args.k_step)
     train_loader = DataLoader(
         train_ds,
         batch_size=args.batch_size,
         shuffle=True,
-        num_workers=0,  # CPU only; keep it simple
+        num_workers=0,
         drop_last=False,
     )
 
     model = ResNetFML(nx=nx, hidden=args.hidden, n_blocks=args.n_blocks).to(device)
     print(f"model: ResNetFML(nx={nx}, hidden={args.hidden}, n_blocks={args.n_blocks}) "
-          f"→ {model.num_parameters():,} params")
+          f"→ {model.num_parameters():,} params;  K-step = {args.k_step}")
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -127,11 +145,13 @@ def main() -> None:
     for epoch in range(args.epochs):
         model.train()
         losses = []
-        for y_n, y_np1 in train_loader:
-            y_n = y_n.to(device)
-            y_np1 = y_np1.to(device)
-            pred = model(y_n)
-            loss = torch.mean((pred - y_np1) ** 2)
+        for y_start, y_future in train_loader:
+            y_start = y_start.to(device)
+            y_future = y_future.to(device)  # (B, K, nx)
+            pred = kstep_forward(model, y_start, k=args.k_step)  # (B, K, nx)
+            loss = torch.mean((pred - y_future) ** 2)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss at epoch {epoch}: {loss}")
             opt.zero_grad(set_to_none=True)
             loss.backward()
             if args.grad_clip is not None and args.grad_clip > 0:
@@ -162,8 +182,6 @@ def main() -> None:
 
     wall = time.time() - t_start
 
-    # Save artifacts
-    ckpt_path = out_dir / "model.pt"
     torch.save(
         {
             "state_dict": model.state_dict(),
@@ -172,9 +190,10 @@ def main() -> None:
                 "hidden": args.hidden,
                 "n_blocks": args.n_blocks,
                 "seed": args.seed,
+                "k_step": args.k_step,
             },
         },
-        ckpt_path,
+        out_dir / "model.pt",
     )
     (out_dir / "history.json").write_text(json.dumps(history, indent=2))
     (out_dir / "train_meta.json").write_text(
@@ -185,13 +204,14 @@ def main() -> None:
                 "batch_size": args.batch_size,
                 "lr": args.lr,
                 "seed": args.seed,
+                "k_step": args.k_step,
                 "n_params": model.num_parameters(),
                 "data_path": str(args.data),
             },
             indent=2,
         )
     )
-    print(f"training done in {wall:.1f}s → {ckpt_path}")
+    print(f"training done in {wall:.1f}s → {out_dir / 'model.pt'}")
 
 
 if __name__ == "__main__":
